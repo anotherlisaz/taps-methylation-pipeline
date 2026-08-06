@@ -1,0 +1,2 @@
+patient,status,sample,lane,fastq_1,fastq_2
+SRR8145389,0,SRR8145389,lane_1,/home/vzolotova/Wolf/SRR8145389_R1.fastq.gz,/home/vzolotova/Wolf/SRR8145389_R2.fastq.gz

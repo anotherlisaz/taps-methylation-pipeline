@@ -1,0 +1,10 @@
+# Python dependencies for methylsim (install into the interpreter that runs the package)
+numpy>=1.24
+pysam>=0.22
+pyyaml>=6.0
+
+# External binaries (NOT pip-installable) — install separately:
+#   art_illumina  (read simulator)  : CONDA_SUBDIR=osx-64 conda create -p ./envs/methylsim -c bioconda -c conda-forge art samtools
+#   samtools      (optional, indexing/inspection)
+# pytest is needed only to run the test suite:
+#   pytest>=7

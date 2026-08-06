@@ -1,0 +1,8 @@
+reference: /home/vzolotova/simulation/methylsim-human/ref/human/ncbi_dataset/data/GCF_000001405.40/chr19.fna
+region: NC_000019.10:10000000-24000000     # 14 Мб, чистое p-плечо до центромеры (~5x больше N)
+outdir: out/scale
+seed: 12345
+protocol: {base: taps, efficiency: 0.995, residual: 0.004, noncpg_level: 0.005}
+methylation: {mode: bimodal, w_high: 0.75, a_hi: 8.0, b_hi: 0.5, a_lo: 0.5, b_lo: 8.0, noncpg_level: 0.005}
+snp: {mode: count, count: 30000, ti_tv: 2.0}
+sim: {simulator: art, art_bin: art_illumina, profile: HS25, read_len: 150, coverage: 30, paired: true, frag_mean: 350, frag_sd: 50}

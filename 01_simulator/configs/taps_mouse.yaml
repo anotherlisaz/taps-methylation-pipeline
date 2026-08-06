@@ -1,0 +1,35 @@
+# TAPS: methylated cytosine -> thymine (matches the SRR8145389 sample chemistry).
+reference: ncbi_dataset/data/GCF_000001635.27/GCF_000001635.27_GRCm39_genomic.fna
+region: NC_000085.7:10000000-12000000   # mouse chr19, clean 2 Mb window
+outdir: out/taps
+seed: 12345
+
+protocol:
+  base: taps          # target_state=methylated, efficiency=0.995, residual=0.004
+  efficiency: 0.995
+  residual: 0.004
+  noncpg_level: 0.005  # slight CHG/CHH background
+
+methylation:
+  mode: bimodal
+  w_high: 0.75         # most CpGs highly methylated; CpG islands unmethylated
+  a_hi: 8.0
+  b_hi: 0.5
+  a_lo: 0.5
+  b_lo: 8.0
+  noncpg_level: 0.005
+
+snp:
+  mode: count
+  count: 4000
+  ti_tv: 2.1
+
+sim:
+  simulator: art
+  art_bin: ./envs/methylsim/bin/art_illumina
+  profile: HS25
+  read_len: 150
+  coverage: 30
+  paired: true
+  frag_mean: 350
+  frag_sd: 50

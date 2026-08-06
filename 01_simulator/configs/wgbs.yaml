@@ -1,0 +1,38 @@
+# WGBS / bisulfite on the HUMAN genome (UNmethylated cytosine -> thymine; opposite TAPS).
+# Human reference: GRCh38.p14, RefSeq assembly GCF_000001405.40.
+# See configs/taps.yaml for the reference/region editing notes (use an ABSOLUTE path and a
+# versioned RefSeq accession like NC_000019.10).
+reference: ref/human/ncbi_dataset/data/GCF_000001405.40/GCF_000001405.40_GRCh38.p14_genomic.fna
+region: NC_000019.10:10000000-12000000
+outdir: out/wgbs
+seed: 12345
+
+protocol:
+  base: wgbs          # target_state=unmethylated, efficiency=0.995, residual=0.004
+  efficiency: 0.995
+  residual: 0.004
+  noncpg_level: 0.005
+
+methylation:
+  mode: bimodal
+  w_high: 0.75
+  a_hi: 8.0
+  b_hi: 0.5
+  a_lo: 0.5
+  b_lo: 8.0
+  noncpg_level: 0.005
+
+snp:
+  mode: count
+  count: 4000
+  ti_tv: 2.1
+
+sim:
+  simulator: art
+  art_bin: art_illumina
+  profile: HS25
+  read_len: 150
+  coverage: 30
+  paired: true
+  frag_mean: 350
+  frag_sd: 50

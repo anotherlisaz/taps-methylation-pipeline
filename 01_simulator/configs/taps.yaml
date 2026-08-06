@@ -1,0 +1,44 @@
+# TAPS on the HUMAN genome (methylated cytosine -> thymine).
+# Human reference: GRCh38.p14, RefSeq assembly GCF_000001405.40.
+#
+# EDIT `reference:` to where you downloaded the genome on the server, and prefer an
+# ABSOLUTE path (validate.py re-opens this exact path later). `region:` must start with a
+# FASTA header = a versioned RefSeq accession (chr19 = NC_000019.10), NOT "chr19".
+# Chromosome accessions: chr1=NC_000001.11  chr19=NC_000019.10  chrX=NC_000023.11  chrY=NC_000024.10
+reference: ref/human/ncbi_dataset/data/GCF_000001405.40/GCF_000001405.40_GRCh38.p14_genomic.fna
+region: NC_000019.10:10000000-12000000   # human chr19, clean 2 Mb window (avoid telomeric N runs)
+outdir: out/taps
+seed: 12345
+
+protocol:
+  base: taps          # target_state=methylated, efficiency=0.995, residual=0.004
+  efficiency: 0.995
+  residual: 0.004
+  noncpg_level: 0.005  # slight CHG/CHH background
+
+methylation:
+  mode: bimodal
+  w_high: 0.75         # most CpGs highly methylated; CpG islands unmethylated
+  a_hi: 8.0
+  b_hi: 0.5
+  a_lo: 0.5
+  b_lo: 8.0
+  noncpg_level: 0.005
+  # To drive the simulation from a REAL human methylation profile instead of the bimodal
+  # model, set:  mode: file  and  profile_path: <Bismark .cov / cytosine report / bedGraph>
+  # (a genome-wide profile is fine — it is filtered to `region`'s chromosome automatically).
+
+snp:
+  mode: count
+  count: 4000
+  ti_tv: 2.1
+
+sim:
+  simulator: art
+  art_bin: art_illumina   # on PATH (conda env active); or an absolute path; or ./envs/methylsim/bin/art_illumina
+  profile: HS25
+  read_len: 150
+  coverage: 30
+  paired: true
+  frag_mean: 350
+  frag_sd: 50

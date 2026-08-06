@@ -1,0 +1,60 @@
+# Данные — не коммитим, всё публично (см. DATA.md)
+*.fa
+*.fna
+*.fasta
+*.fai
+*.fq
+*.fastq
+*.fastq.gz
+*.bam
+*.bai
+*.sam
+*.cram
+*.vcf
+*.vcf.gz
+*.bed
+*.bed.gz
+*.bedGraph
+*.cov
+*.cov.gz
+*.CGmap
+*.CGmap.gz
+*.CX_report.txt
+*.CpG_report.txt
+*.tsv.gz
+*.parquet
+*.pkl
+
+# Индексы
+bolt_index*/
+*_index/
+*.bwt
+*.pac
+*.sa
+*.amb
+*.ann
+*.opac
+
+# Прогоны и выводы
+out/
+work/
+results/
+.nextflow*
+*.log
+slurm-*.out
+sarek.*.out
+sarek.*.err
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+envs/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# macOS
+.DS_Store
+._*
