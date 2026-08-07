@@ -37,7 +37,15 @@
 относительно правила, потому что строит собственное разбиение и хоронит
 разреженные SNP в большом смешанном листе.
 
-Вторая гарантия — критерий принятия листа, а не подгонка post hoc:
+Вторая гарантия — ЗАТУХАНИЕ ПО ГЛУБИНЕ: вклад дерева убывает с ростом покрытия и
+на высоком покрытии обнуляется. Обоснование в `damping_factor`, кратко: правило
+уходит в uncertain при comp_cov < 3, и при медианной глубине комплементарной цепи
+около 4 такой сайт — обычная выборочная изменчивость, а при медиане 28 это уже
+признак неполадки (повтор, мисмэппинг), а не малой выборки. К тому же на высоком
+покрытии правило и так берёт всё — на 60x это 117 из 117 при precision 1.000, —
+так что вмешиваться там нечем улучшить и есть чем испортить.
+
+Третья гарантия — критерий принятия листа, а не подгонка post hoc:
 
   * лист выдаёт `SNP` только если на обучении он ЧИСТЫЙ (все объекты — SNP),
     опирается на >= --min-leaf-support наблюдений и его нижняя граница Уилсона
@@ -473,6 +481,43 @@ def predict(node, x):
     return node["label"], node
 
 
+# ============================================================ затухание по глубине
+
+def damping_factor(med_comp_cov, d0, d1):
+    """Насколько дерево вообще имеет право вмешиваться: 1 = в полную силу, 0 = молчит.
+
+    Затухание завязано на медианную глубину КОМПЛЕМЕНТАРНОЙ цепи образца, и это
+    не произвольная ручка. Правило уходит в uncertain при comp_cov < 3. При медиане
+    4 такой сайт — обычная выборочная изменчивость, и разобрать его осмысленно.
+    При медиане 28 один-два рида там, где ожидается 28, означают не малую выборку,
+    а неполадку: повтор, мисмэппинг, край покрытия. Достраивать вызов по такому
+    сайту нельзя — и, что важнее, незачем: на высоком покрытии правило и так берёт
+    всё (на 60x это 117 из 117 при precision 1.000), поэтому вмешательство может
+    только испортить.
+
+    Между d0 и d1 фактор падает линейно, вне отрезка — насыщается.
+    """
+    if d1 <= d0:
+        return 1.0 if med_comp_cov <= d0 else 0.0
+    s = (d1 - med_comp_cov) / (d1 - d0)
+    return max(0.0, min(1.0, s))
+
+
+def damped_requirements(scale, min_support, min_lb):
+    """Требования к листу с поправкой на затухание.
+
+    При scale = 1 это исходные пороги. По мере роста покрытия нижняя граница
+    Уилсона, которую обязан показать лист, подтягивается к 1.0 (а её невозможно
+    достичь при конечной выборке), и одновременно растёт требуемая опора. В пределе
+    дерево перестаёт выдавать решения само, без отдельного выключателя.
+    """
+    if scale <= 0.0:
+        return (float("inf"), 1.0)
+    lb_req = min_lb + (1.0 - min_lb) * (1.0 - scale)
+    sup_req = math.ceil(min_support / scale)
+    return (sup_req, lb_req)
+
+
 def dump_rules(node, out, depth=0, prefix="корень"):
     pad = "  " * depth
     if node["leaf"]:
@@ -670,8 +715,29 @@ def cmd_apply(args):
     mode = model.get("mode", "replace")
     print(f"[info] режим модели: {mode}", file=sys.stderr)
 
+    p = model["params"]
+    if args.no_damp:
+        scale, sup_req, lb_req = 1.0, p["min_leaf_support"], p["min_precision_lb"]
+        print("[info] затухание по глубине ОТКЛЮЧЕНО", file=sys.stderr)
+    else:
+        scale = damping_factor(norm["med_comp_cov"],
+                               args.damp_ref_depth, args.damp_off_depth)
+        sup_req, lb_req = damped_requirements(
+            scale, p["min_leaf_support"], p["min_precision_lb"])
+        print(f"[info] медиана комплементарной цепи {norm['med_comp_cov']:.1f} -> "
+              f"вклад дерева {100*scale:.0f}% "
+              f"(полный до {args.damp_ref_depth:g}, ноль от {args.damp_off_depth:g})",
+              file=sys.stderr)
+        if scale <= 0:
+            print("[info] покрытие высокое — дерево молчит, вызовы правила "
+                  "проходят как есть", file=sys.stderr)
+        else:
+            print(f"[info] требования к листу: опора >= {sup_req}, "
+                  f"Wilson LB >= {lb_req:.3f}", file=sys.stderr)
+
     changed = Counter()
     dist = Counter()
+    damped = 0
     for rec, test in zip(recs, is_test):
         if mode == "uncertain-only" and rec["call_rule"] != "uncertain":
             # правило уже уверено и на своих вызовах точно — не вмешиваемся
@@ -679,6 +745,11 @@ def cmd_apply(args):
             leaf = {"n": 0, "precision_snp": float("nan")}
         else:
             lab, leaf = predict(tree, featurise(rec, norm))
+            if lab != "uncertain":
+                lb = leaf["lb_snp"] if lab == "SNP" else leaf["lb_meth"]
+                if leaf["n"] < sup_req or lb < lb_req:
+                    lab = "uncertain"      # затухание: лист не дотянул до порога
+                    damped += 1
         dist[lab] += 1
         if lab != rec["call_rule"]:
             changed[f"{rec['call_rule']} -> {lab}"] += 1
@@ -691,6 +762,8 @@ def cmd_apply(args):
     out.close()
 
     print(f"[info] решения дерева: {dict(dist)}", file=sys.stderr)
+    if damped:
+        print(f"[info] затуханием снято решений: {damped:,}", file=sys.stderr)
     if changed:
         print("[info] изменения относительно правила:", file=sys.stderr)
         for k, v in changed.most_common():
@@ -755,6 +828,15 @@ def main():
                    help="от чьей медианной глубины считать нормировку признаков: "
                         "from-data (по применяемому образцу — даёт перенос между "
                         "покрытиями) или from-model (как на обучении)")
+    a.add_argument("--damp-ref-depth", type=float, default=4.0,
+                   help="медиана комплементарной цепи, до которой дерево работает "
+                        "в полную силу")
+    a.add_argument("--damp-off-depth", type=float, default=16.0,
+                   help="медиана, начиная с которой дерево молчит совсем: там "
+                        "правило уже забирает всё, а низкое локальное покрытие "
+                        "означает не малую выборку, а неполадку")
+    a.add_argument("--no-damp", action="store_true",
+                   help="отключить затухание (для замеров «как было»)")
     a.set_defaults(func=cmd_apply)
 
     args = ap.parse_args()
