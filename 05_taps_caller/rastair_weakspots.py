@@ -22,10 +22,14 @@ Usage:
 import sys, gzip, math
 from collections import defaultdict, Counter
 import pysam
+from taps_snp_tree import (iter_call_rows, methylation_denominator,
+                           rastair_methylation_denominator)
 
 REF, TRUTH, SNPS, COMP, RAST = sys.argv[1:6]
 TOL = 1
-def op(p): return gzip.open(p, "rt") if p.endswith(".gz") else open(p)
+def op(p):
+    with (gzip.open(p, "rt") if p.endswith(".gz") else open(p)) as fh:
+        yield from fh
 
 # ---- truth ----
 truth = {}; chrom = None
@@ -58,13 +62,16 @@ def near(s, q): return any((q+d) in s for d in range(-TOL, TOL+1))
 comp_at_pos = {}; call_at_pos = {}; comp_snp = set(); comp_cov_topC = defaultdict(int)
 taps_beta = {}
 acc = defaultdict(lambda: [0.0, 0])
-for ln in op(COMP):
-    f = ln.rstrip("\n").split("\t")
-    if f[0] == "chrom" or len(f) < 10: continue
-    pos = int(f[1]); strand = f[2]; cov = int(f[5]); beta = float(f[6])
-    cr = int(f[7]); ca = int(f[8]); call = f[9]; topC = pos if strand == "+" else pos-1
+for row in iter_call_rows(COMP):
+    pos = int(row["pos"]); strand = row["strand"]; cov = int(row["cov"]); beta = float(row["beta"])
+    cr = int(row["comp_ref"]); ca = int(row["comp_alt"]); call = row["call"]
+    topC = pos if strand == "+" else pos-1
     comp_at_pos[pos] = cr+ca; call_at_pos[pos] = call; comp_cov_topC[topC] += cr+ca
-    acc[topC][0] += beta*cov; acc[topC][1] += cov
+    if (cov > 0 and math.isfinite(beta)
+            and ("gt_status" not in row or row["gt_status"] in ("accepted", "legacy"))):
+        weight = methylation_denominator(row)
+        if weight > 0 and math.isfinite(weight):
+            acc[topC][0] += beta*weight; acc[topC][1] += weight
     if call == "SNP": comp_snp.add(pos)
 taps_beta = {k:(v[0]/v[1]) for k,v in acc.items() if v[1] > 0}
 
@@ -81,9 +88,10 @@ for ln in op(RAST):
         start = int(f[1]); strand = f[5]; unmod = int(f[6]); mod = int(f[7]); gt = f[11]
     except (ValueError, IndexError): continue
     try: beta = float(f[4])
-    except ValueError: beta = (mod/(mod+unmod)) if mod+unmod else None
-    w = mod+unmod; key = start+1 if strand != "-" else start
-    if beta is not None and w > 0: racc[key][0] += beta*w; racc[key][1] += w
+    except ValueError: beta = None
+    w = rastair_methylation_denominator(f, ref); key = start+1 if strand != "-" else start
+    if beta is not None and math.isfinite(beta) and w > 0:
+        racc[key][0] += beta*w; racc[key][1] += w
     try: ras_cov[key] = int(f[10])
     except (ValueError, IndexError): pass
     if not is_ref_gt(gt): ras_snp.add(key); ras_snp.add(start+1)

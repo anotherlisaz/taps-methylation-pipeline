@@ -21,12 +21,16 @@ Usage:
 import sys, gzip, math, bisect
 from collections import defaultdict, Counter
 import pysam
+from taps_snp_tree import (iter_call_rows, methylation_denominator,
+                           rastair_methylation_denominator)
 
 REF, TRUTH, SNPS, COMP, RAST = sys.argv[1:6]
 MIN_COV = 4
 TOL = 1  # допуск ±1bp при сопоставлении SNP-позиций (разные конвенции координат)
 
-def op(p): return gzip.open(p, "rt") if p.endswith(".gz") else open(p)
+def op(p):
+    with (gzip.open(p, "rt") if p.endswith(".gz") else open(p)) as fh:
+        yield from fh
 
 # ------------------------------------------------------------------ truth CpG β
 truth = {}; chrom = None
@@ -67,17 +71,30 @@ def near_snp(p):  # дистанция до ближайшего truth-SNP (дл
 
 # --------------------------------------------------- Метод A: bsbolt+compstrand
 comp_acc = defaultdict(lambda: [0.0, 0]); comp_snp_pos = set(); comp_snp_topC = set()
+comp_raw_acc = defaultdict(lambda: [0.0, 0]); comp_seen = set()
 comp_call = Counter()
-for ln in op(COMP):
-    f = ln.rstrip("\n").split("\t")
-    if f[0] == "chrom" or len(f) < 10: continue
-    pos = int(f[1]); strand = f[2]; cov = int(f[5]); beta = float(f[6]); call = f[9]
+has_genotypes = False
+for row in iter_call_rows(COMP):
+    pos = int(row["pos"]); strand = row["strand"]; cov = int(row["cov"])
+    beta = float(row["beta"]); call = row["call"]
+    has_genotypes |= row.get("gt_status") not in (None, "legacy")
     topC = pos if strand == "+" else pos - 1
-    comp_acc[topC][0] += beta * cov; comp_acc[topC][1] += cov
+    # A missing methylation estimate is not a missing site or a missing SNP call.
+    comp_seen.add(topC)
+    if (cov > 0 and math.isfinite(beta)
+            and ("gt_status" not in row or row["gt_status"] in ("accepted", "legacy"))):
+        weight = methylation_denominator(row)
+        if weight > 0 and math.isfinite(weight):
+            comp_acc[topC][0] += beta * weight; comp_acc[topC][1] += weight
+    # The raw contrast is a distinct quantity, never a corrected-beta fallback.
+    raw_beta = float(row["beta_raw"]) if "beta_raw" in row else (int(row["mC"]) / cov if cov else float("nan"))
+    if cov > 0 and math.isfinite(raw_beta):
+        comp_raw_acc[topC][0] += raw_beta * cov; comp_raw_acc[topC][1] += cov
     comp_call[call] += 1
     if call == "SNP":
         comp_snp_pos.add(pos); comp_snp_topC.add(topC)
 comp_beta = {k: (v[0] / v[1], v[1]) for k, v in comp_acc.items() if v[1] > 0}
+comp_raw_beta = {k: (v[0] / v[1], v[1]) for k, v in comp_raw_acc.items() if v[1] > 0}
 print(f"Метод A call dist: {dict(comp_call)}")
 
 # ----------------------------------------------------------- Метод B: rastair
@@ -86,6 +103,7 @@ def is_ref_gt(gt):
     return g in ("C/C", "G/G", "CC", "GG", "REF", "0/0", ".", "")
 ras_acc = defaultdict(lambda: [0.0, 0]); ras_gt = Counter()
 ras_snp_pos = set(); ras_snp_topC = set(); ras_examples = []
+ras_seen = set()
 for ln in op(RAST):
     if ln.startswith(("#", "track", "browser")): continue
     f = ln.rstrip("\n").split("\t")
@@ -94,10 +112,11 @@ for ln in op(RAST):
         start = int(f[1]); strand = f[5]; unmod = int(f[6]); mod = int(f[7]); gt = f[11]
     except (ValueError, IndexError): continue
     try: beta = float(f[4])
-    except ValueError: beta = (mod / (mod + unmod)) if (mod + unmod) else None
-    w = mod + unmod
+    except ValueError: beta = None
+    w = rastair_methylation_denominator(f, ref)
     key = start + 1 if strand != "-" else start
-    if beta is not None and w > 0:
+    ras_seen.add(key)
+    if beta is not None and math.isfinite(beta) and w > 0:
         ras_acc[key][0] += beta * w; ras_acc[key][1] += w
     ras_gt[gt] += 1
     if not is_ref_gt(gt):
@@ -118,6 +137,7 @@ def pearson(xs, ys):
     sxx = sum((a - mx) ** 2 for a in xs); syy = sum((b - my) ** 2 for b in ys)
     return sxy / math.sqrt(sxx * syy) if sxx > 0 and syy > 0 else float('nan')
 def st(pairs):
+    pairs = [(a, b) for a, b in pairs if math.isfinite(a) and math.isfinite(b)]
     if not pairs: return "n=0"
     n = len(pairs); t = [a for a, b in pairs]; o = [b for a, b in pairs]
     return (f"n={n:6d}  MAE={sum(abs(b-a) for a,b in pairs)/n:.4f}  "
@@ -125,12 +145,15 @@ def st(pairs):
             f"bias={sum(b-a for a,b in pairs)/n:+.4f}  r={pearson(t,o):.4f}")
 def beta_rows(bd, drop=frozenset()):
     return [(truth[p], bd[p][0]) for p in truth
-            if p not in drop and p in bd and bd[p][1] >= MIN_COV]
+            if p not in drop and p in bd and bd[p][1] >= MIN_COV
+            and math.isfinite(truth[p]) and math.isfinite(bd[p][0])]
 
 print("\n" + "=" * 78); print("A. ТОЧНОСТЬ β (метилирование) против truth, cov>=4"); print("=" * 78)
 print(f"  Метод A  bsbolt+compstrand (SNP-сайты исключены)  {st(beta_rows(comp_beta, comp_snp_topC))}")
+if has_genotypes:
+    print(f"  Метод A  конечные genotype-aware β (включая het) {st(beta_rows(comp_beta))}")
 print(f"  Метод B  rastair                                  {st(beta_rows(ras_beta, ras_snp_topC))}")
-print(f"  [контраст] raw bsbolt-adapt (БЕЗ SNP-фильтра)     {st(beta_rows(comp_beta))}")
+print(f"  [контраст] raw bsbolt-adapt (БЕЗ SNP-фильтра)     {st(beta_rows(comp_raw_beta))}")
 
 # --------------------------------------------------------------- SNP-детекция
 def prec_recall(snpset):
@@ -151,8 +174,8 @@ print(f"  (mimic∩CpG={len(mimic_cpg)} — потолок recall для orienta
 
 # ------------------------------------------------------------------- dropout
 print("\n" + "=" * 78); print("C. DROPOUT (truth-CpG, не вызванные методом)"); print("=" * 78)
-for name, bd in [("A  bsbolt+compstrand", comp_beta), ("B  rastair", ras_beta)]:
-    miss = [p for p in truth if p not in bd]
+for name, seen in [("A  bsbolt+compstrand", comp_seen), ("B  rastair", ras_seen)]:
+    miss = [p for p in truth if p not in seen]
     nsnp = sum(1 for p in miss if near_snp(p) <= 1)
     print(f"  {name:28s} dropout={len(miss):5d}/{len(truth)} "
           f"({100*len(miss)/len(truth):.1f}%)  из них <=1bp от SNP: {nsnp}")
@@ -163,7 +186,7 @@ n_eval = n_raw = raw_high = a_flag = b_flag = 0; raw_b = []
 for q in mimic_cpg:
     topC = q if ref[q - 1] == "C" else q - 1
     n_eval += 1
-    ob, c = comp_beta.get(topC, (None, 0))
+    ob, c = comp_raw_beta.get(topC, (None, 0))
     if ob is not None and c >= MIN_COV:
         n_raw += 1; raw_b.append(ob)
         if ob >= 0.5: raw_high += 1
@@ -173,6 +196,6 @@ mean_raw = sum(raw_b) / len(raw_b) if raw_b else float('nan')
 print(f"  mimic-SNP на CpG: {n_eval}")
 print(f"  raw bsbolt-adapt (без фильтра): вызвал {n_raw} как 'метилирование', "
       f"средн β={mean_raw:.3f}, из них β>=0.5: {raw_high}  <- ложные methylation-вызовы")
-print(f"  Метод A (с фильтром): поймал SNP {a_flag}/{n_eval} ({100*a_flag/n_eval:.0f}%)")
-print(f"  Метод B (rastair):    поймал SNP {b_flag}/{n_eval} ({100*b_flag/n_eval:.0f}%)")
+print(f"  Метод A (с фильтром): поймал SNP {a_flag}/{n_eval} ({100*a_flag/n_eval if n_eval else float('nan'):.0f}%)")
+print(f"  Метод B (rastair):    поймал SNP {b_flag}/{n_eval} ({100*b_flag/n_eval if n_eval else float('nan'):.0f}%)")
 print("\nDONE.")

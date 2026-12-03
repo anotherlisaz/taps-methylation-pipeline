@@ -35,6 +35,7 @@ import math
 import random
 import sys
 from collections import Counter
+from taps_snp_tree import iter_call_rows
 
 
 def op_read(path):
@@ -46,23 +47,19 @@ def op_read(path):
 def read_calls(path, want_split=True):
     """Читает выход каллера или дерева. Ключ — (chrom, pos, strand)."""
     rows = {}
-    with op_read(path) as fh:
-        for ln in fh:
-            f = ln.rstrip("\n").split("\t")
-            if not f or f[0] == "chrom" or len(f) < 10:
-                continue
-            try:
-                key = (f[0], int(f[1]), f[2])
-                rows[key] = {
-                    "cov": int(f[5]),
-                    "beta": float(f[6]),
-                    "comp_ref": int(f[7]),
-                    "comp_alt": int(f[8]),
-                    "call": f[9],
-                    "split": f[11] if (want_split and len(f) > 11) else None,
-                }
-            except (ValueError, IndexError):
-                continue
+    for fields in iter_call_rows(path):
+        try:
+            key = (fields["chrom"], int(fields["pos"]), fields["strand"])
+            rows[key] = {
+                **fields,
+                "cov": int(fields["cov"]),
+                "beta": float(fields["beta"]),
+                "comp_ref": int(fields["comp_ref"]),
+                "comp_alt": int(fields["comp_alt"]),
+                "split": fields.get("split") if want_split else None,
+            }
+        except (ValueError, KeyError):
+            continue
     return rows
 
 
@@ -188,11 +185,14 @@ def beta_stats(rows, keys, truth_cpg):
     for k in keys:
         if rows[k]["call"] != "methylation":
             continue
+        if "gt_status" in rows[k] and rows[k]["gt_status"] not in ("accepted", "legacy"):
+            continue
         chrom, pos, strand = k
         top_c = pos if strand == "+" else pos - 1
         t = truth_cpg.get((chrom, top_c))
-        if t is not None:
-            pairs.append((t, rows[k]["beta"]))
+        beta = rows[k]["beta"]
+        if t is not None and math.isfinite(t) and math.isfinite(beta):
+            pairs.append((t, beta))
     if not pairs:
         return None
     n = len(pairs)
