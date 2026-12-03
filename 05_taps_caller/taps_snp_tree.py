@@ -125,7 +125,7 @@ FEATURES = [
     "comp_ref_rel",       # счётчик ref, нормированный на ту же медиану
     "comp_alt_rel",       # счётчик alt, нормированный на ту же медиану
     "cov_rel",            # покрытие своей цепи / медиана по образцу
-    "beta",               # mC / cov
+    "beta",               # RAW mC / cov (not genotype-corrected beta)
     "beta_lb",            # нижняя граница Уилсона на beta
     "comp_share",         # comp_cov / (cov + comp_cov) — перекос покрытия между цепями
     "strand_minus",       # 0 = Watson CpG (+), 1 = Crick CpG (-)
@@ -176,7 +176,7 @@ def featurise(rec, norm):
         comp_ref / mc,
         comp_alt / mc,
         cov / mv,
-        rec["beta"],
+        rec["beta_raw"],
         wilson_lb(rec["mC"], cov),
         (comp_cov / total) if total else 0.0,
         1.0 if rec["strand"] == "-" else 0.0,
@@ -188,32 +188,116 @@ def featurise(rec, norm):
 
 CALL_HEADER = ["chrom", "pos", "strand", "mC", "unmC", "cov",
                "beta", "comp_ref", "comp_alt", "call"]
+TREE_HEADER = ["call_rule", "split", "leaf_n", "leaf_prec"]
+CALL_ALIASES = {"comp_G": "comp_ref", "comp_A": "comp_alt"}
+
+
+def read_call_header(path):
+    """Return canonical column names, retaining named extension fields.
+
+    Historical ten-column files without a header remain readable. Unnamed extra
+    columns are preserved, but never guessed to be genotype or split metadata.
+    """
+    with op_read(path) as fh:
+        for ln in fh:
+            if not ln.strip() or ln.startswith("#"):
+                continue
+            fields = ln.rstrip("\r\n").split("\t")
+            if fields[0] == "chrom":
+                header = [CALL_ALIASES.get(name, name) for name in fields]
+                if len(header) != len(set(header)):
+                    raise ValueError(f"Duplicate call-table column in {path}")
+                missing = set(CALL_HEADER) - set(header)
+                if missing:
+                    raise ValueError(f"Missing call-table columns in {path}: {sorted(missing)}")
+                return header
+            return CALL_HEADER + [f"extra_{i + 1}" for i in range(10, len(fields))]
+    return list(CALL_HEADER)
+
+
+def iter_call_rows(path):
+    """Stream header-addressed caller/tree rows without discarding metadata."""
+    header = read_call_header(path)
+    with op_read(path) as fh:
+        for line_number, ln in enumerate(fh, 1):
+            if not ln.strip() or ln.startswith("#"):
+                continue
+            fields = ln.rstrip("\r\n").split("\t")
+            if fields[0] == "chrom":
+                continue
+            if len(fields) != len(header):
+                raise ValueError(f"{path}:{line_number}: expected {len(header)} columns, got {len(fields)}")
+            yield dict(zip(header, fields))
+
+
+def methylation_denominator(row):
+    """Effective count underlying beta; raw conversion fractions still use cov.
+
+    Heterozygote correction removes the expected alternate-allele contribution
+    from mC. Pool corrected estimates with that same reduced denominator rather
+    than giving removed alternate-allele observations extra weight.
+    """
+    cov = float(row["cov"])
+    if row.get("beta_status") == "heterozygote_corrected":
+        return max(float(row["mC"]) - cov / 2.0, 0.0) + float(row["unmC"])
+    return cov
+
+
+def rastair_methylation_denominator(fields, reference):
+    """Use effective counts only for explicit REF calls at original FASTA CpGs.
+
+    Rastair's BED mod/unmod columns are raw counts even when beta is corrected.
+    Historical BEDs, NEW contexts and other genotypes retain their raw weights;
+    the BED name/context column is not an authoritative reference nucleotide.
+    """
+    unmod, mod = float(fields[6]), float(fields[7])
+    cov = mod + unmod
+    if len(fields) < 15 or fields[14] != "REF":
+        return cov
+    start = int(fields[1])
+    genotype = fields[11].strip().upper()
+    if (fields[5] == "+" and 0 <= start < len(reference) - 1
+            and reference[start:start + 2].upper() == "CG"):
+        heterozygotes, hom_alt = {"C/T", "T/C"}, "T/T"
+    elif (fields[5] == "-" and 0 < start < len(reference)
+            and reference[start - 1:start + 1].upper() == "CG"):
+        heterozygotes, hom_alt = {"G/A", "A/G"}, "A/A"
+    else:
+        return cov
+    if genotype == hom_alt:
+        return 0.0  # No reference C allele contributes a methylation estimate.
+    if genotype in heterozygotes:
+        return max(mod - cov / 2.0, 0.0) + unmod
+    return cov
 
 
 def read_calls(path):
-    """Читает выход taps_caller_compstrand[_gt].py."""
+    """Read caller output; beta_raw is the historical tree feature, not beta."""
     out = []
-    with op_read(path) as fh:
-        for ln in fh:
-            f = ln.rstrip("\n").split("\t")
-            if not f or f[0] == "chrom" or len(f) < 10:
-                continue
-            try:
-                out.append({
-                    "chrom": f[0],
-                    "pos": int(f[1]),
-                    "strand": f[2],
-                    "mC": int(f[3]),
-                    "unmC": int(f[4]),
-                    "cov": int(f[5]),
-                    "beta": float(f[6]),
-                    "comp_ref": int(f[7]),
-                    "comp_alt": int(f[8]),
-                    "call_rule": f[9],
-                    "raw": f[:10],
-                })
-            except (ValueError, IndexError):
-                continue
+    for fields in iter_call_rows(path):
+        try:
+            cov, mod = int(fields["cov"]), int(fields["mC"])
+            raw_beta = float(fields.get("beta_raw", "nan"))
+            if not math.isfinite(raw_beta):
+                raw_beta = mod / cov if cov > 0 else 0.0
+            out.append({
+                "chrom": fields["chrom"],
+                "pos": int(fields["pos"]),
+                "strand": fields["strand"],
+                "mC": mod,
+                "unmC": int(fields["unmC"]),
+                "cov": cov,
+                "beta": float(fields["beta"]),
+                "beta_raw": raw_beta,
+                "comp_ref": int(fields["comp_ref"]),
+                "comp_alt": int(fields["comp_alt"]),
+                "call_rule": fields["call"],
+                "genotype": fields.get("genotype", "./."),
+                "gt_status": fields.get("gt_status"),
+                "fields": fields,
+            })
+        except (ValueError, KeyError):
+            continue
     return out
 
 
@@ -708,9 +792,13 @@ def cmd_apply(args):
     is_test = block_split(recs, model["split"]["block"],
                           model["split"]["test_frac"], model["split"]["seed"])
 
+    # Keep the caller's full schema, including genotype and beta provenance.
+    # Reapplying a tree replaces its own annotations instead of duplicating them.
+    extras = [name for name in read_call_header(args.calls)
+              if name not in CALL_HEADER and name not in TREE_HEADER]
+    output_header = CALL_HEADER + extras + TREE_HEADER
     out = op_write(args.out)
-    # первые 10 колонок совпадают с форматом каллера -> compare_snp.py читается без правок
-    out.write("\t".join(CALL_HEADER) + "\tcall_rule\tsplit\tleaf_n\tleaf_prec\n")
+    out.write("\t".join(output_header) + "\n")
 
     mode = model.get("mode", "replace")
     print(f"[info] режим модели: {mode}", file=sys.stderr)
@@ -739,8 +827,11 @@ def cmd_apply(args):
     dist = Counter()
     damped = 0
     for rec, test in zip(recs, is_test):
-        if mode == "uncertain-only" and rec["call_rule"] != "uncertain":
-            # правило уже уверено и на своих вызовах точно — не вмешиваемся
+        if (rec["gt_status"] == "accepted"
+                or (mode == "uncertain-only" and rec["call_rule"] != "uncertain")):
+            # A binary tree cannot overturn an accepted diploid genotype, even
+            # in replace mode. Historical confident rule calls retain their
+            # original uncertain-only protection as well.
             lab = rec["call_rule"]
             leaf = {"n": 0, "precision_snp": float("nan")}
         else:
@@ -753,12 +844,21 @@ def cmd_apply(args):
         dist[lab] += 1
         if lab != rec["call_rule"]:
             changed[f"{rec['call_rule']} -> {lab}"] += 1
-        row = list(rec["raw"])
-        row[9] = lab
+        row = dict(rec["fields"])
+        row["call"] = lab
+        if "gt_status" in row and rec["gt_status"] not in ("accepted", "legacy"):
+            # A tree-only SNP/non-SNP classification does not resolve genotype
+            # or supply a valid correction. Never promote beta_raw to beta.
+            # Explicit legacy mode retains its documented uncorrected beta.
+            row["beta"] = "nan"
+            if "beta_status" in row:
+                row["beta_status"] = row["beta_status"] or "genotype_uncertain"
         prec = leaf["precision_snp"]
-        out.write("\t".join(row)
-                  + f"\t{rec['call_rule']}\t{'test' if test else 'train'}"
-                  + f"\t{leaf['n']}\t{'nan' if prec != prec else f'{prec:.4f}'}\n")
+        row["call_rule"] = row.get("call_rule", rec["call_rule"])
+        row["split"] = "test" if test else "train"
+        row["leaf_n"] = str(leaf["n"])
+        row["leaf_prec"] = "nan" if not math.isfinite(prec) else f"{prec:.4f}"
+        out.write("\t".join(row.get(name, "") for name in output_header) + "\n")
     out.close()
 
     print(f"[info] решения дерева: {dict(dist)}", file=sys.stderr)
